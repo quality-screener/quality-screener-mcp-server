@@ -74,6 +74,26 @@ def patch_guard(monkeypatch: pytest.MonkeyPatch):
     return install
 
 
+def test_scores_show_asks_for_the_exact_ticker(patch_guard: Any) -> None:
+    """"T" must return AT&T, not the best-scored companies with a T in their name.
+
+    Args:
+        patch_guard: Factory that installs a recording client.
+    """
+    row = {"ticker": "T", "description": "x" * 5000, "duplicates": [{"ticker": "T.SW"}, {"ticker": "SOBA.DE"}]}
+    client = patch_guard({"data": [row]})
+
+    result = server.scores_show(" t ")
+
+    call = client.calls[0]
+    assert call["path"] == "/v1/scores/list"
+    assert call["json"] == {"tickers": ["T"]}
+    assert call["params"]["include_duplicates"] == "true"
+    assert client.tools == ["scores_show"]
+    assert result["data"][0]["duplicates"] == ["T.SW", "SOBA.DE"]
+    assert len(result["data"][0]["description"]) < 5000
+
+
 def test_score_compute_forwards_countries(patch_guard) -> None:
     """``score_compute`` forwards the ``countries`` filter to the custom-score endpoint."""
     client = patch_guard()

@@ -13,16 +13,83 @@ otherwise hold the serverless function until ``maxDuration``.
 
 from contextlib import asynccontextmanager
 
+import json
+
 from fastapi import FastAPI, Request
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from qscreener_mcp.oauth import begin_email_verification_capture, current_email_verification_detail
 from qscreener_mcp.server import mcp
 
 
 def _is_mcp_endpoint(path: str) -> bool:
     return path.rstrip("/") == "/mcp"
+
+
+class EmailVerificationMiddleware:
+    """Answer 403 with the backend's message when the token owner must verify their email.
+
+    The MCP auth layer turns every rejected token into 401 invalid_token.
+    load_access_token records a whoami 403 for unverified email on this request;
+    only that case is rewritten. Every other failure stays 401.
+
+    Pure ASGI on purpose: Starlette's BaseHTTPMiddleware runs the app in a child
+    task, so a context variable set during token validation would not be visible here.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not _is_mcp_endpoint(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+
+        begin_email_verification_capture()
+        start: dict | None = None
+        body = bytearray()
+
+        async def capture(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                start = message
+                return
+            if message["type"] == "http.response.body":
+                body.extend(message.get("body", b""))
+                if message.get("more_body", False):
+                    return
+                detail = current_email_verification_detail()
+                if start is not None and start["status"] == 401 and detail is not None:
+                    await _send_verification_required(send, detail)
+                    return
+                if start is not None:
+                    await send(start)
+                await send(message)
+                return
+            await send(message)
+
+        await self.app(scope, receive, capture)
+
+
+async def _send_verification_required(send, detail: str) -> None:
+    body = json.dumps({"error": "email_verification_required", "error_description": detail}).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 403,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+                (
+                    b"www-authenticate",
+                    ('Bearer error="insufficient_scope", error_description="' + detail + '"').encode(),
+                ),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
 
 
 class RejectMcpGetMiddleware(BaseHTTPMiddleware):
@@ -61,6 +128,8 @@ def create_app() -> FastAPI:
 
     application = FastAPI(title="qscreener-mcp", lifespan=_lifespan)
     application.add_middleware(RejectMcpGetMiddleware)
+    # Added last so it runs first and sees the auth layer's 401 on the way out.
+    application.add_middleware(EmailVerificationMiddleware)
     application.mount("/", inner)
     return application
 

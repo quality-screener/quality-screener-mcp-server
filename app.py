@@ -66,7 +66,8 @@ class EmailVerificationMiddleware:
                     return
                 if start is not None:
                     await send(start)
-                await send(message)
+                # Earlier chunks were buffered above; send them together with this last one.
+                await send({"type": "http.response.body", "body": bytes(body), "more_body": False})
                 return
             await send(message)
 

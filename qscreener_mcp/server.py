@@ -505,10 +505,18 @@ def scores_top(limit: int = 20) -> dict:
 
 
 @mcp.tool(annotations=_readonly("Show ticker score"))
-def scores_show(ticker: str) -> dict:
-    """Return the score row(s) for a single ticker."""
-    body = _filters(ticker=ticker.upper())
-    return _guard(lambda c: c.post("/v1/scores/list", params={"limit": 5, "include_duplicates": "true"}, json=body), tool=Tool.SCORES_SHOW)
+def scores_show(ticker: str, full_rows: bool = False) -> dict:
+    """Return the score row for a single ticker (exact symbol, e.g. "AAPL" or "ASML.AS").
+
+    ``data`` is empty when the ticker is unknown: use ``tickers_search`` to find a symbol by
+    company name. The row is slimmed for MCP by default (``duplicates`` as ticker strings,
+    ``description`` truncated); pass ``full_rows=True`` for the raw backend payload.
+    """
+    # ``tickers`` is an exact match. The ``ticker`` filter is a text search over symbols and
+    # company names sorted by score, so "T" returned five other companies instead of AT&T.
+    body = {"tickers": [ticker.strip().upper()]}
+    params = {"limit": 1, "include_duplicates": "true"}
+    return _slim_score_rows(_guard(lambda c: c.post("/v1/scores/list", params=params, json=body), tool=Tool.SCORES_SHOW), full_rows)
 
 
 @mcp.tool(annotations=_readonly("Scores for tickers"))

@@ -109,3 +109,64 @@ def test_mcp_http_methods_on_vercel_app() -> None:
         )
         assert posted.status_code != 405
         assert posted.status_code < 500
+
+        # The email-verification middleware buffers /mcp responses. Every response,
+        # including the auth failures, must still deliver its complete body.
+        import json
+
+        import httpx
+
+        from qscreener_mcp import oauth
+
+        initialize = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"},
+            },
+        }
+        accept = {"Accept": "application/json, text/event-stream"}
+
+        def complete(response) -> None:
+            assert response.content, "response body is empty"
+            if "content-length" in response.headers:
+                assert int(response.headers["content-length"]) == len(response.content)
+
+        missing = client.post("/mcp", json=initialize, headers=accept)
+        assert missing.status_code == 401
+        complete(missing)
+        assert missing.json()["error"] == "invalid_token"
+
+        real_client = httpx.AsyncClient
+        detail = "Verify your email at https://qualityscreener.io/auth/verify-email, then retry"
+
+        def backend(status: int, body: dict):
+            def factory(*args, **kwargs):
+                kwargs["transport"] = httpx.MockTransport(lambda request: httpx.Response(status, json=body))
+                return real_client(*args, **kwargs)
+
+            return factory
+
+        auth = {**accept, "Authorization": "Bearer cli-token"}
+        try:
+            oauth.httpx.AsyncClient = backend(401, {"detail": "Invalid or expired CLI token."})
+            invalid = client.post("/mcp", json=initialize, headers=auth)
+            assert invalid.status_code == 401
+            complete(invalid)
+
+            oauth.httpx.AsyncClient = backend(403, {"detail": detail})
+            unverified = client.post("/mcp", json=initialize, headers=auth)
+            assert unverified.status_code == 403
+            complete(unverified)
+            assert unverified.json()["error_description"] == detail
+
+            oauth.httpx.AsyncClient = backend(200, {"user_id": "user-1"})
+            verified = client.post("/mcp", json=initialize, headers=auth)
+            assert verified.status_code == 200
+            complete(verified)
+            assert "protocolVersion" in json.dumps(verified.json())
+        finally:
+            oauth.httpx.AsyncClient = real_client

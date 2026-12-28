@@ -8,7 +8,7 @@ memory, and the REST contract with the `quality-screener` backend.
 
 1. **No business logic here.** This is a thin, stateless façade. If a change needs
    computation, it belongs behind a REST endpoint in `quality-screener/`.
-   Payload *shaping* (`_slim_score_rows`, `normalize_config`) is the one allowed
+   Payload *shaping* (`_slim_score_rows`, `_use_overall_rank`, `normalize_config`) is the one allowed
    exception — see [Adapters](#adapters).
 2. **Branch off `main`** (this repo's default), in a worktree under
    `../worktrees/quality-screener-mcp-server/<branch-slug>/`.
@@ -91,7 +91,7 @@ result becomes `{"status": "ok"}`.
 
 ## Adapters
 
-Three deliberate exceptions to "no logic", each fixing a real production failure
+Four deliberate exceptions to "no logic", each fixing a real production failure
 (see `../memory/decisions/mcp-facade-adapters.md`):
 
 - **`normalize_config()`** reshapes loose `CustomScoreConfig` inputs (snake_case, legacy
@@ -104,6 +104,9 @@ Three deliberate exceptions to "no logic", each fixing a real production failure
   ticker strings and truncates `description` to `DESCRIPTION_LIMIT`. The backend embeds
   full rows for the frontend's expandable rows — ~74% of a ~690 KB payload on a 40-ticker
   call, enough to blow client limits. Pass `full_rows=True` for the raw response.
+- **`_use_overall_rank()`** (`scores_show`, `scores_for_tickers`) sets `rank` to the overall rank
+  from the newest `score_history` point. The backend's `rank` is the position in the response,
+  so a single-ticker lookup always said 1.
 - **Client headers** `X-Stobot-Client` / `X-Stobot-Client-Op` identify MCP traffic and the
   originating tool to the backend. Analytics metadata only — nothing in auth depends on them.
 
@@ -124,7 +127,7 @@ Tests mock at the seam, never over the network — no live backend required.
 |---|---|
 | `test_tool_filters.py` | Request shaping. Monkeypatches `server._guard` to inject a `_RecordingClient` and asserts on the captured path / params / json. |
 | `test_config_normalization.py` | `normalize_config()` input reshaping. |
-| `test_slim_rows.py` | `_slim_score_rows()` collapsing and `full_rows=True` passthrough. |
+| `test_slim_rows.py` | `_slim_score_rows()` collapsing, `_use_overall_rank()`, and `full_rows=True` passthrough. |
 | `test_token_resolution.py` | `_bearer_token()` precedence; fakes `server.mcp.get_context`. |
 | `test_client_headers.py` | The analytics headers `ApiClient` attaches. |
 

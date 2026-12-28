@@ -284,6 +284,28 @@ def _slim_score_rows(resp: Any, full_rows: bool = False) -> Any:
     return resp
 
 
+def _use_overall_rank(resp: Any, full_rows: bool = False) -> Any:
+    """Make ``rank`` the company's place among all scored companies (payload shaping).
+
+    The backend numbers the rows of each response, so a lookup of one ticker always said
+    ``rank: 1``. The overall rank is in the newest ``score_history`` point, which holds the
+    default score. It is used only when that point has the score shown in the row; otherwise
+    (saved scoring system, second listing, no history) ``rank`` is ``None``.
+
+    Error dicts, non-list payloads and ``full_rows=True`` pass through untouched.
+    """
+    if full_rows or not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
+        return resp
+    for row in resp["data"]:
+        if not isinstance(row, dict):
+            continue
+        history = row.get("score_history") or [{}]
+        latest, score = history[-1], row.get("score")
+        current = score is not None and latest.get("score") == score and not row.get("duplicate_of")
+        row["rank"] = latest.get("rank") if current else None
+    return resp
+
+
 def _filters(
     *,
     ticker: Optional[str] = None,
@@ -509,14 +531,19 @@ def scores_show(ticker: str, full_rows: bool = False) -> dict:
     """Return the score row for a single ticker (exact symbol, e.g. "AAPL" or "ASML.AS").
 
     ``data`` is empty when the ticker is unknown: use ``tickers_search`` to find a symbol by
-    company name. The row is slimmed for MCP by default (``duplicates`` as ticker strings,
-    ``description`` truncated); pass ``full_rows=True`` for the raw backend payload.
+    company name. ``rank`` is the place among all scored companies (1 = best), null for a
+    second listing of a company (see ``duplicate_of``).
+
+    The row is slimmed for MCP by default (``duplicates`` as ticker strings, ``description``
+    truncated); pass ``full_rows=True`` for the raw backend payload, where ``rank`` is only
+    the position in the response.
     """
     # ``tickers`` is an exact match. The ``ticker`` filter is a text search over symbols and
     # company names sorted by score, so "T" returned five other companies instead of AT&T.
     body = {"tickers": [ticker.strip().upper()]}
     params = {"limit": 1, "include_duplicates": "true"}
-    return _slim_score_rows(_guard(lambda c: c.post("/v1/scores/list", params=params, json=body), tool=Tool.SCORES_SHOW), full_rows)
+    resp = _guard(lambda c: c.post("/v1/scores/list", params=params, json=body), tool=Tool.SCORES_SHOW)
+    return _slim_score_rows(_use_overall_rank(resp, full_rows), full_rows)
 
 
 @mcp.tool(annotations=_readonly("Scores for tickers"))
@@ -532,8 +559,12 @@ def scores_for_tickers(
     requires being signed in and owning that system). Tickers with no score are
     omitted from the response. Results are sorted by quality score descending.
 
-    Rows are slimmed for MCP by default (``duplicates`` as ticker strings,
-    ``description`` truncated); pass ``full_rows=True`` for the raw backend payload.
+    ``rank`` is the place among all scored companies under the default score (1 = best). It is
+    null under a saved scoring system and for a second listing of a company.
+
+    Rows are slimmed for MCP by default (``duplicates`` as ticker strings, ``description``
+    truncated); pass ``full_rows=True`` for the raw backend payload, where ``rank`` is only
+    the position in the response.
 
     Args:
         tickers: Exact ticker symbols to score (e.g. ["AAPL", "MSFT", "ASML.AS"]).
@@ -548,7 +579,8 @@ def scores_for_tickers(
         "tickers": [t.upper() for t in tickers],
         "scoring_system_id": scoring_system_id,
     })
-    return _slim_score_rows(_guard(lambda c: c.post("/v1/scores/by-tickers", json=body), tool=Tool.SCORES_FOR_TICKERS), full_rows)
+    resp = _guard(lambda c: c.post("/v1/scores/by-tickers", json=body), tool=Tool.SCORES_FOR_TICKERS)
+    return _slim_score_rows(_use_overall_rank(resp, full_rows), full_rows)
 
 
 @mcp.tool(annotations=_readonly("Score statistics"))

@@ -24,6 +24,7 @@ needs. When the key is unset the original in-memory + on-disk behaviour is
 kept so a single-process Railway / Docker / local deploy needs no new env.
 """
 
+import contextvars
 import json
 import logging
 import os
@@ -168,6 +169,50 @@ def _code_entry(authorization_code: str) -> Optional[dict[str, Any]]:
     }
 
 
+# Set while validating a bearer token whose owner must verify their email.
+# Holds a mutable dict created by the HTTP middleware for the current request.
+# The MCP SDK validates the token in a child task, which gets a copy of the
+# context, so the middleware and load_access_token share the dict, not the variable.
+_email_verification_detail: contextvars.ContextVar[Optional[dict[str, str]]] = contextvars.ContextVar(
+    "email_verification_detail", default=None
+)
+
+_LEGACY_EMAIL_VERIFICATION_DETAIL = "Email verification required"
+
+
+def email_verification_detail(response: httpx.Response) -> Optional[str]:
+    """Return the backend's message when whoami refused an unverified email, else None.
+
+    Matches both the current message and the older "Email verification required".
+    """
+    if response.status_code != 403:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if not isinstance(detail, str):
+        return None
+    lowered = detail.casefold()
+    if detail == _LEGACY_EMAIL_VERIFICATION_DETAIL or ("verify your email" in lowered and "verify-email" in lowered):
+        return detail
+    return None
+
+
+def begin_email_verification_capture() -> dict[str, str]:
+    """Start recording an email-verification refusal for the current request."""
+    holder: dict[str, str] = {}
+    _email_verification_detail.set(holder)
+    return holder
+
+
+def current_email_verification_detail() -> Optional[str]:
+    """Message recorded by load_access_token for the current request, if any."""
+    holder = _email_verification_detail.get()
+    return holder.get("detail") if holder else None
+
+
 class StobotOAuthProvider(OAuthAuthorizationServerProvider):
     """OAuth AS that bridges FastMCP auth to the stobot CLI token system."""
 
@@ -296,7 +341,14 @@ class StobotOAuthProvider(OAuthAuthorizationServerProvider):
     # ------------------------------------------------------------------ #
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        """Validate a bearer token by calling the backend whoami endpoint."""
+        """Validate a bearer token by calling the backend whoami endpoint.
+
+        A 403 that means the owner's email is not verified is remembered for this
+        request, so the HTTP layer can answer 403 with that message instead of 401.
+        """
+        holder = _email_verification_detail.get()
+        if holder is not None:
+            holder.clear()
         try:
             async with httpx.AsyncClient(timeout=10.0) as http:
                 response = await http.get(
@@ -304,6 +356,15 @@ class StobotOAuthProvider(OAuthAuthorizationServerProvider):
                     headers={CLI_TOKEN_HEADER: token},
                 )
             if response.status_code != 200:
+                detail = email_verification_detail(response)
+                if detail is not None:
+                    if holder is not None:
+                        holder["detail"] = detail
+                    _log.warning(
+                        "Token validation refused: email verification required (backend returned 403 from %s/v1/cli/auth/whoami)",
+                        self._api_url,
+                    )
+                    return None
                 _log.warning(
                     "Token validation failed: backend returned %s from %s/v1/cli/auth/whoami",
                     response.status_code,
